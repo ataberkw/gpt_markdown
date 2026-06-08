@@ -63,12 +63,68 @@ class _MdWidgetState extends State<MdWidget>
   @override
   void initState() {
     super.initState();
-    list = MarkdownComponent.generate(
-      widget.context,
+    list = _generate(widget.context);
+  }
+
+  /// Generates the span list for the current [MdWidget.exp], reusing a
+  /// previously-parsed result when one is cached.
+  ///
+  /// A virtualized list (chat, feed, …) destroys and recreates this [State]
+  /// every time a bubble scrolls out of and back into the cache extent, which
+  /// otherwise re-runs the full markdown parse from scratch. Caching the
+  /// top-level span list keyed by the source plus a value-signature of the
+  /// active style/theme makes scroll re-entry an O(1) lookup.
+  ///
+  /// Two cases are never cached and always re-parse:
+  ///  * the streaming tail ([MdWidget.isStreaming]) — [didUpdateWidget] diffs
+  ///    character growth between renders to drive the fade-in, which a cache
+  ///    hit would defeat; and
+  ///  * inline sub-parses (`!includeGlobalComponents`) — cheap recursive
+  ///    fragments handled inside [MarkdownComponent.generate].
+  List<InlineSpan> _generate(BuildContext context) {
+    if (widget.isStreaming || !widget.includeGlobalComponents) {
+      return MarkdownComponent.generate(
+        context,
+        widget.exp,
+        widget.config,
+        widget.includeGlobalComponents,
+      );
+    }
+    final key = _cacheKey();
+    final cached = _spanCache.get(key);
+    if (cached != null) return cached;
+    final spans = MarkdownComponent.generate(
+      context,
       widget.exp,
       widget.config,
       widget.includeGlobalComponents,
     );
+    _spanCache.put(key, spans);
+    return spans;
+  }
+
+  /// Cache key for [_generate]: the markdown source plus a value-signature of
+  /// the exact [GptMarkdownConfig] fields that [GptMarkdownConfig.isSame] uses
+  /// to decide a re-parse. Matching that field set keeps the cache precisely as
+  /// correct as the widget's own update logic would be.
+  ///
+  /// Reads nothing from the ancestor tree (no Theme.of / GptMarkdownTheme.of):
+  /// this runs in initState, and inside a SliverLayoutBuilder layout callback an
+  /// inherited-widget lookup there throws ("deactivated widget's ancestor").
+  /// Theme-driven differences still reach the cache through config.style, the
+  /// same way the package itself decides to reparse.
+  String _cacheKey() {
+    final c = widget.config;
+    final sig = Object.hash(
+      c.style,
+      c.textAlign,
+      c.textScaler,
+      c.maxLines,
+      c.overflow,
+      c.followLinkColor,
+      c.textDirection,
+    );
+    return '${widget.exp} $sig';
   }
 
   void _onTick(Duration elapsed) {
@@ -95,12 +151,7 @@ class _MdWidgetState extends State<MdWidget>
         !oldWidget.config.isSame(widget.config)) {
       final oldCharCount = _countRenderChars(list);
 
-      list = MarkdownComponent.generate(
-        context,
-        widget.exp,
-        widget.config,
-        widget.includeGlobalComponents,
-      );
+      list = _generate(context);
 
       final newCharCount = _countRenderChars(list);
 
@@ -345,6 +396,41 @@ class _MdWidgetState extends State<MdWidget>
     final c = color ?? Colors.white;
     return c.withValues(alpha: opacity);
   }
+}
+
+/// Process-wide bounded LRU cache of top-level markdown span lists, shared by
+/// every [MdWidget]. See [_MdWidgetState._generate] for what is (and isn't)
+/// cached and why reusing the span lists across widget instances is safe
+/// (spans hold only immutable widget configs — no live recognizers or render
+/// objects — so each mount inflates its own elements).
+final _MarkdownSpanCache _spanCache = _MarkdownSpanCache(128);
+
+class _MarkdownSpanCache {
+  _MarkdownSpanCache(this.capacity);
+
+  final int capacity;
+
+  // A plain Map is insertion-ordered (LinkedHashMap), so the first key is the
+  // least-recently-used once we re-insert on every access.
+  final Map<String, List<InlineSpan>> _entries = {};
+
+  List<InlineSpan>? get(String key) {
+    final hit = _entries.remove(key);
+    if (hit != null) _entries[key] = hit; // promote to most-recently-used
+    return hit;
+  }
+
+  void put(String key, List<InlineSpan> spans) {
+    _entries.remove(key);
+    _entries[key] = spans;
+    if (_entries.length > capacity) {
+      _entries.remove(_entries.keys.first); // evict least-recently-used
+    }
+  }
+
+  int get length => _entries.length;
+
+  void clear() => _entries.clear();
 }
 
 /// Tracks a range of characters and the time its fade animation started.

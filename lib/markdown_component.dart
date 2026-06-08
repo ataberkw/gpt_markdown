@@ -31,6 +31,53 @@ abstract class MarkdownComponent {
     SourceTag(),
   ];
 
+  /// Compiled regexes are memoized: `generate` runs on every widget build
+  /// (and, in virtualized lists, on every scroll re-entry), so recompiling
+  /// the combined regex per call — and an anchored `^…$` regex per component
+  /// per matched token — dominated parse time. The grammar has a small fixed
+  /// number of distinct patterns, so these caches stay tiny and never need
+  /// eviction.
+  static final Map<String, RegExp> _combinedRegexCache = {};
+  static final Map<String, RegExp> _anchoredRegexCache = {};
+
+  static RegExp _combinedRegexFor(String joinedPattern) =>
+      _combinedRegexCache[joinedPattern] ??= RegExp(
+        joinedPattern,
+        multiLine: true,
+        dotAll: true,
+      );
+
+  static RegExp _anchoredRegexFor(RegExp source) {
+    final key = '${source.pattern} '
+        '${source.isMultiLine} ${source.isDotAll}';
+    return _anchoredRegexCache[key] ??= RegExp(
+      '^${source.pattern}\$',
+      multiLine: source.isMultiLine,
+      dotAll: source.isDotAll,
+    );
+  }
+
+  /// Counts top-level (`includeGlobalComponents`) parses. Used by tests to
+  /// assert the span cache in [MdWidget] prevents re-parsing on scroll
+  /// re-entry; harmless in production.
+  static int debugGenerateCount = 0;
+
+  /// Clears every parse cache and resets [debugGenerateCount]. Test-only;
+  /// the caches are otherwise process-lived.
+  static void debugResetCaches() {
+    debugGenerateCount = 0;
+    _combinedRegexCache.clear();
+    _anchoredRegexCache.clear();
+    _spanCache.clear();
+  }
+
+  /// Number of entries in the top-level span cache (test instrumentation).
+  static int get debugSpanCacheLength => _spanCache.length;
+
+  /// `(combined, anchored)` compiled-regex cache sizes (test instrumentation).
+  static (int, int) get debugRegexCacheSizes =>
+      (_combinedRegexCache.length, _anchoredRegexCache.length);
+
   /// Generate widget for markdown widget
   static List<InlineSpan> generate(
     BuildContext context,
@@ -38,28 +85,20 @@ abstract class MarkdownComponent {
     final GptMarkdownConfig config,
     bool includeGlobalComponents,
   ) {
+    if (includeGlobalComponents) debugGenerateCount++;
     var components =
         includeGlobalComponents
             ? config.components ?? MarkdownComponent.globalComponents
             : config.inlineComponents ?? MarkdownComponent.inlineComponents;
     List<InlineSpan> spans = [];
     Iterable<String> regexes = components.map<String>((e) => e.exp.pattern);
-    final combinedRegex = RegExp(
-      regexes.join("|"),
-      multiLine: true,
-      dotAll: true,
-    );
+    final combinedRegex = _combinedRegexFor(regexes.join("|"));
     text.splitMapJoin(
       combinedRegex,
       onMatch: (p0) {
         String element = p0[0] ?? "";
         for (var each in components) {
-          var p = each.exp.pattern;
-          var exp = RegExp(
-            '^$p\$',
-            multiLine: each.exp.isMultiLine,
-            dotAll: each.exp.isDotAll,
-          );
+          var exp = _anchoredRegexFor(each.exp);
           if (exp.hasMatch(element)) {
             spans.add(each.span(context, element, config));
             return "";
