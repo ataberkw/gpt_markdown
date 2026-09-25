@@ -113,6 +113,10 @@ class _MdWidgetState extends State<MdWidget>
   /// inherited-widget lookup there throws ("deactivated widget's ancestor").
   /// Theme-driven differences still reach the cache through config.style, the
   /// same way the package itself decides to reparse.
+  ///
+  /// The component sets are keyed by type, not identity: callers rebuild the
+  /// lists every build, but the same text parsed with a different syntax set
+  /// (e.g. full markdown vs. a restricted one) must not share spans.
   String _cacheKey() {
     final c = widget.config;
     final sig = Object.hash(
@@ -123,9 +127,16 @@ class _MdWidgetState extends State<MdWidget>
       c.overflow,
       c.followLinkColor,
       c.textDirection,
+      _componentsSignature(c.components),
+      _componentsSignature(c.inlineComponents),
     );
     return '${widget.exp} $sig';
   }
+
+  static int? _componentsSignature(List<MarkdownComponent>? components) =>
+      components == null
+          ? null
+          : Object.hashAll(components.map((e) => e.runtimeType));
 
   void _onTick(Duration elapsed) {
     _accumulatedMs = _tickerBaseMs + elapsed.inMilliseconds;
